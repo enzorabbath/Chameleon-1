@@ -246,8 +246,8 @@ static uint8_t clamp8(float v) {
 /*
  * Photo looks. Within one picture every step is the same for every pixel: nothing is treated
  * differently because it is dark, bright, or in a certain place. Only the settings are worked out for
- * each picture (how strong its colour cast is, how dark it is).
- *   1. compression noise and block edges removed by filtering on many shifted grids of 8 x 8 blocks;
+ * each picture (its colour cast, how dark it is, how far apart its shadows and highlights are).
+ *   1. compression noise, faint lines and block edges removed by filtering on many shifted grids of 8 x 8 blocks;
  *      colour noise filtered along the edges of the brightness plane, which also sharpens colour edges
  *   2. the slight softness of the lens corrected
  *   3. one shift and one gain for each of red, green and blue, against the colour cast
@@ -341,8 +341,11 @@ static void box(const float *s, int w, int h, int r, float *o, float *tmp) {
 
 /* Removes compression noise. The camera stores blocks of 8 x 8, each as a sum of 64 waves. This splits
  * the picture into such blocks again, on 16 grids shifted against the camera's, drops the waves weaker
- * than `least` and averages the results. Blocks that need few waves count more. */
-static int remove_block_noise(const float *s, int w, int h, float least, float *o) {
+ * than a limit and averages the results. Blocks that need few waves count more. The limit is higher for
+ * waves that are plain horizontal or vertical lines, because the camera adds faint lines, mostly
+ * horizontal ones. */
+static int remove_block_noise(const float *s, int w, int h, float *o) {
+    const float least = 5, least_horizontal = 12, least_vertical = 8;
     enum { P = 8 };
     int pw = w + 2 * P, ph = h + 2 * P;
     size_t pn = (size_t)pw * (size_t)ph;
@@ -374,7 +377,8 @@ static int remove_block_noise(const float *s, int w, int h, float least, float *
                     for (int v = 0; v < 8; v++) {
                         float a = 0;
                         for (int x = 0; x < 8; x++) a += t[u][x] * DCT_C[v][x];
-                        if (u + v > 0 && fabsf(a) <= least) continue;
+                        float limit = v == 0 ? least_horizontal : u == 0 ? least_vertical : least;
+                        if (u + v > 0 && fabsf(a) <= limit) continue;
                         kept++;
                         for (int x = 0; x < 8; x++) c[u][x] += a * DCT_C[v][x];
                     }
@@ -488,7 +492,7 @@ static int render_look(const look_t *k, float *Y, float *Cb, float *Cr, int W, i
     for (int i = 0; i < cn; i++) guide[i] = Ys[i] / 255;
     clean_colour(Cb, guide, cw, ch, ab, bb, t);
     clean_colour(Cr, guide, cw, ch, ar, br, t);
-    if (remove_block_noise(O, W, H, 5, F) != 0) {
+    if (remove_block_noise(O, W, H, F) != 0) {
         free(mem);
         return -1;
     }
@@ -559,10 +563,16 @@ static int render_look(const look_t *k, float *Y, float *Cb, float *Cr, int W, i
         if ((float)lit > 0.02f * (float)valid) half = 0.35f * half + 0.65f * bright;
     }
     float gamma = clampf(logf(116 / 255.0f) / logf(fmaxf(half, 0.02f)), 0.62f, 1);
+    /* a photo that already runs from deep shadow to bright sky gets no extra contrast, and its shadows
+     * are kept open */
+    float range = percentile(S, valid, 0.9f, 2, NULL) - percentile(S, valid, 0.1f, 2, NULL);
+    float wide = smooth(range, 0.5f, 0.85f);
+    float contrast = k->contrast * (1 - wide), deepen = 0.45f * (1 - 0.6f * wide);
+    gamma = fminf(gamma, 1 - 0.15f * wide);
     for (int i = 0; i <= STEPS + 1; i++) {
         float a = powf(clampf(((float)i / STEPS - black) / (1 - black), 0, 1), gamma);
-        a += (a * a * (3 - 2 * a) - a) * k->contrast;
-        curve[i] = a * (0.55f + 0.45f * smooth(a, 0, 0.10f));
+        a += (a * a * (3 - 2 * a) - a) * contrast;
+        curve[i] = a * (1 - deepen + deepen * smooth(a, 0, 0.10f));
     }
 
     for (int y = 0; y < H; y++)

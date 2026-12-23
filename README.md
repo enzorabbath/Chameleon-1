@@ -32,8 +32,11 @@ This is a hobby project, tested with one camera.
 
 | | Status |
 |---|---|
-| Earlier version (October 2026) | Downloaded photos and showed webcam video from a real camera |
-| Current version, 2.6 (December 2026) | Compiles on an Apple silicon Mac with Swift 6.3. The changes since October have not been confirmed with a real camera: automatic saving, retrying damaged pictures, and the photo looks |
+| First version (October 2026) | Downloaded photos and showed webcam video from a real camera |
+| Version 2.6 (December 2026) | Built on an Apple silicon Mac. Downloaded and automatically saved 15 photos from a real camera |
+| Current version, 2.7 (December 2026) | Not yet used with a camera. Only the C code for the photo looks has changed since 2.6 |
+| Webcam mode | Worked in October. Not tried again since |
+| Retrying damaged pictures | Tested only with a simulated camera |
 | Picture decoder and download code | Tested against a simulated camera, using raw data from a real one |
 | This public copy | Has its own icons and leaves out some artwork (see below) |
 | Intel Macs | Should build, not tested |
