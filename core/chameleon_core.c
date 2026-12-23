@@ -247,8 +247,8 @@ static uint8_t clamp8(float v) {
  * Photo looks. Within one picture every step is the same for every pixel: nothing is treated
  * differently because it is dark, bright, or in a certain place. Only the settings are worked out for
  * each picture (how strong its colour cast is, how dark it is).
- *   1. noise averaged away between look-alike spots nearby, so that edges and texture stay; colour
- *      noise filtered along the edges of the brightness plane
+ *   1. compression noise and block edges removed by filtering on many shifted grids of 8 x 8 blocks;
+ *      colour noise filtered along the edges of the brightness plane, which also sharpens colour edges
  *   2. the slight softness of the lens corrected
  *   3. one shift and one gain for each of red, green and blue, against the colour cast
  *   4. one curve: the camera's 17..233 to the full range, dark pictures brightened, contrast
@@ -262,10 +262,10 @@ typedef struct {
 } look_t;
 
 static const look_t LOOKS[] = {
-    {0.85f, 22, 0.25f, 1.0f, 1.05f, 0},  /* CC_LOOK_NATURAL */
-    {0.70f, 18, 0.65f, 1.2f, 1.40f, 0},  /* CC_LOOK_VIVID */
-    {0.75f, 18, 0.30f, 0.4f, 0.95f, 1},  /* CC_LOOK_FILM */
-    {0.85f, 22, 0.55f, 1.2f, 0.00f, 0},  /* CC_LOOK_BW */
+    {0.85f, 22, 0.25f, 1.6f, 1.05f, 0},  /* CC_LOOK_NATURAL */
+    {0.70f, 18, 0.65f, 1.9f, 1.40f, 0},  /* CC_LOOK_VIVID */
+    {0.75f, 18, 0.30f, 0.65f, 0.95f, 1},  /* CC_LOOK_FILM */
+    {0.85f, 22, 0.55f, 1.9f, 0.00f, 0},  /* CC_LOOK_BW */
 };
 
 static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
@@ -339,60 +339,64 @@ static void box(const float *s, int w, int h, int r, float *o, float *tmp) {
     }
 }
 
-/* Non-local means: each pixel becomes the average of the pixels within 5 of it, weighted by how alike
- * their 3 x 3 surroundings are. */
-static int nl_means(const float *s, int w, int h, float strength, float *o) {
-    enum { R = 5, P = R + 1, LUT = 1024 };
-    const float top = 12;               /* exp(-12) is as good as nothing */
-    const float scale = 1 / (9 * strength * strength);
-    float lut[LUT + 1];
-    int pw = w + 2 * P;
-    float *pad = (float *)malloc(sizeof(float) * (size_t)pw * (size_t)(h + 2 * P));
-    float *sum = (float *)calloc((size_t)w * (size_t)h, sizeof(float));
-    float *row = (float *)malloc(sizeof(float) * (size_t)w * 3);
-    if (!pad || !sum || !row) {
-        free(pad); free(sum); free(row);
+/* Removes compression noise. The camera stores blocks of 8 x 8, each as a sum of 64 waves. This splits
+ * the picture into such blocks again, on 16 grids shifted against the camera's, drops the waves weaker
+ * than `least` and averages the results. Blocks that need few waves count more. */
+static int remove_block_noise(const float *s, int w, int h, float least, float *o) {
+    enum { P = 8 };
+    int pw = w + 2 * P, ph = h + 2 * P;
+    size_t pn = (size_t)pw * (size_t)ph;
+    float *pad = (float *)malloc(sizeof(float) * pn);
+    float *sum = (float *)calloc(pn, sizeof(float));
+    float *weight = (float *)calloc(pn, sizeof(float));
+    if (!pad || !sum || !weight) {
+        free(pad); free(sum); free(weight);
         return -1;
     }
-    for (int i = 0; i <= LUT; i++) lut[i] = expf(-top * (float)i / LUT);
     for (int y = -P; y < h + P; y++)
         for (int x = -P; x < w + P; x++) {
             int yy = y < 0 ? -1 - y : y >= h ? 2 * h - 1 - y : y;
             int xx = x < 0 ? -1 - x : x >= w ? 2 * w - 1 - x : x;
             pad[(y + P) * pw + x + P] = s[yy * w + xx];
         }
-    memset(o, 0, sizeof(float) * (size_t)w * (size_t)h);
-    for (int dy = -R; dy <= R; dy++)
-        for (int dx = -R; dx <= R; dx++) {
-            for (int y = -1; y <= h; y++) {
-                /* squared differences of this row, summed over 3 neighbours, kept for 3 rows */
-                const float *a = pad + (y + P) * pw + P;
-                const float *b = pad + (y + P + (y < 0 || y >= h ? 0 : dy)) * pw + P + dx;
-                float *t = row + (y + 3) % 3 * w;
-                if (y < 0 || y >= h) b = pad + ((y < 0 ? 0 : h - 1) + P + dy) * pw + P + dx;
-                if (y < 0 || y >= h) a = pad + ((y < 0 ? 0 : h - 1) + P) * pw + P;
-                float l = (a[0] - b[0]) * (a[0] - b[0]), c = l;
-                for (int x = 0; x < w; x++) {
-                    int nx = x + 1 < w ? x + 1 : x;
-                    float r = (a[nx] - b[nx]) * (a[nx] - b[nx]);
-                    t[x] = l + c + r;
-                    l = c;
-                    c = r;
-                }
-                if (y < 1) continue;
-                const float *q = pad + (y - 1 + P + dy) * pw + P + dx;
-                float *oo = o + (y - 1) * w, *ss = sum + (y - 1) * w;
-                for (int x = 0; x < w; x++) {
-                    float e = (row[x] + row[w + x] + row[2 * w + x]) * scale - 0.6f;
-                    if (e >= top) continue;
-                    float g = e <= 0 ? 1 : lut[(int)(e * (LUT / top))];
-                    oo[x] += g * q[x];
-                    ss[x] += g;
+    for (int shift = 0; shift < 64; shift++) {
+        int sy = shift / 8, sx = shift % 8;
+        if ((sy + 2 * sx) % 4 != 0) continue;
+        for (int by = sy; by + 8 <= ph; by += 8)
+            for (int bx = sx; bx + 8 <= pw; bx += 8) {
+                const float *b = pad + by * pw + bx;
+                float t[8][8] = {{0}}, c[8][8] = {{0}}, back[8][8] = {{0}};
+                int kept = 0;
+                for (int u = 0; u < 8; u++)
+                    for (int y = 0; y < 8; y++)
+                        for (int x = 0; x < 8; x++) t[u][x] += DCT_C[u][y] * b[y * pw + x];
+                for (int u = 0; u < 8; u++)
+                    for (int v = 0; v < 8; v++) {
+                        float a = 0;
+                        for (int x = 0; x < 8; x++) a += t[u][x] * DCT_C[v][x];
+                        if (u + v > 0 && fabsf(a) <= least) continue;
+                        kept++;
+                        for (int x = 0; x < 8; x++) c[u][x] += a * DCT_C[v][x];
+                    }
+                for (int y = 0; y < 8; y++)
+                    for (int u = 0; u < 8; u++)
+                        for (int x = 0; x < 8; x++) back[y][x] += DCT_C[u][y] * c[u][x];
+                float k = 1.0f / (float)kept;
+                for (int y = 0; y < 8; y++) {
+                    float *so = sum + (by + y) * pw + bx, *wo = weight + (by + y) * pw + bx;
+                    for (int x = 0; x < 8; x++) {
+                        so[x] += back[y][x] * k;
+                        wo[x] += k;
+                    }
                 }
             }
+    }
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            size_t i = (size_t)(y + P) * (size_t)pw + (size_t)(x + P);
+            o[y * w + x] = sum[i] / weight[i];
         }
-    for (int i = 0; i < w * h; i++) o[i] /= sum[i];
-    free(pad); free(sum); free(row);
+    free(pad); free(sum); free(weight);
     return 0;
 }
 
@@ -412,10 +416,11 @@ static void median3(const float *s, int w, int h, float *o) {
         }
 }
 
-/* Noise filter for a colour plane that follows the edges of the brightness plane g (0..1). */
-static void clean_colour(float *c, const float *g, int w, int h, float *t[6]) {
+/* Noise filter for a colour plane that follows the edges of the brightness plane g (0..1): the clean
+ * colour is a * g + b. Because a and b change slowly, they also give the colour at full size. */
+static void clean_colour(float *c, const float *g, int w, int h, float *a, float *b, float *t[6]) {
     int n = w * h;
-    float *mg = t[0], *mc = t[1], *gc = t[2], *gg = t[3], *a = t[4], *tmp = t[5];
+    float *mg = t[0], *mc = b, *gc = t[2], *gg = t[3], *tmp = t[5];
     median3(c, w, h, a);
     memcpy(c, a, sizeof(float) * (size_t)n);
     for (int i = 0; i < n; i++) {
@@ -468,25 +473,32 @@ static int render_look(const look_t *k, float *Y, float *Cb, float *Cr, int W, i
                        uint8_t *rgba) {
     enum { STEPS = 4096 };
     int n = W * H, cw = W / 2, ch = H / 2, cn = cw * ch;
-    float *mem = (float *)malloc(sizeof(float) * ((size_t)n * 4 + (size_t)cn * 8 + STEPS + 2));
+    float *mem = (float *)malloc(sizeof(float) * ((size_t)n * 6 + (size_t)cn * 12 + STEPS + 2));
     if (!mem) return -1;
     float *O = mem, *F = O + n, *S = F + n, *T = S + n;
-    float *Ys = T + n, *guide = Ys + cn, *t[6];
+    float *Fb = T + n, *Fr = Fb + n;    /* the colours at full size */
+    float *Ys = Fr + n, *guide = Ys + cn, *t[6];
     for (int i = 0; i < 6; i++) t[i] = guide + cn * (i + 1);
-    float *curve = t[5] + cn;
+    float *ab = t[5] + cn, *bb = ab + cn, *ar = bb + cn, *br = ar + cn;
+    float *curve = br + cn;
 
     /* noise */
     for (int i = 0; i < n; i++) O[i] = Y[i] + 128.0f;
     shrink(O, W, H, 2, Ys);
     for (int i = 0; i < cn; i++) guide[i] = Ys[i] / 255;
-    clean_colour(Cb, guide, cw, ch, t);
-    clean_colour(Cr, guide, cw, ch, t);
-    if (nl_means(O, W, H, 2.0f, F) != 0) {
+    clean_colour(Cb, guide, cw, ch, ab, bb, t);
+    clean_colour(Cr, guide, cw, ch, ar, br, t);
+    if (remove_block_noise(O, W, H, 5, F) != 0) {
         free(mem);
         return -1;
     }
-    for (int i = 0; i < n; i++) F[i] += (O[i] - F[i]) * 0.2f;   /* some grain, or it looks painted */
-    gauss(F, W, H, 0.9f, S, T);         /* the lens is a little soft */
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            int i = y * W + x;
+            Fb[i] = sample2x(ab, cw, ch, x, y) * F[i] / 255 + sample2x(bb, cw, ch, x, y);
+            Fr[i] = sample2x(ar, cw, ch, x, y) * F[i] / 255 + sample2x(br, cw, ch, x, y);
+        }
+    gauss(F, W, H, 1.1f, S, T);         /* the lens is a little soft */
     for (int i = 0; i < n; i++) F[i] += (F[i] - S[i]) * k->crisp;
 
     /* colour cast, judged from the middle tones */
@@ -526,7 +538,7 @@ static int render_look(const look_t *k, float *Y, float *Cb, float *Cr, int W, i
     /* black point and brightening, judged from the brightness after that; S = brightness 0..1 */
 #define LEVELS(x, y, v)                                                                           \
     do {                                                                                          \
-        colour_rgb(sample2x(Cb, cw, ch, x, y), sample2x(Cr, cw, ch, x, y), v);                    \
+        colour_rgb(Fb[(y) * W + (x)], Fr[(y) * W + (x)], v);                                      \
         for (int c = 0; c < 3; c++)                                                               \
             v[c] = clampf((F[(y) * W + (x)] + v[c] - shift[c]) * gain[c], 0, 1);                  \
     } while (0)
